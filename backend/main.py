@@ -11,6 +11,8 @@ import uuid
 import zipfile
 import base64
 from typing import List, Optional
+from urllib.parse import quote
+from botocore.exceptions import ClientError, BotoCoreError
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse, RedirectResponse
@@ -616,9 +618,40 @@ def download_hd_photo(photo_id: str):
             media_type="application/octet-stream"
         )
 
-    # Redirect to presigned Cloudflare R2 download URL
-    download_url = r2_storage.get_presigned_url(r2_key)
-    return RedirectResponse(url=download_url, status_code=307)
+    # Stream the original through the same-origin API so mobile browsers
+    # receive a real attachment instead of navigating to an external R2 URL.
+    try:
+        obj = r2_storage.get_r2_client().get_object(
+            Bucket=r2_storage.R2_BUCKET, Key=r2_key
+        )
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if code in ("NoSuchKey", "404", "NotFound"):
+            raise HTTPException(status_code=404, detail="Photo originale absente du stockage.") from exc
+        raise HTTPException(status_code=503, detail="Stockage distant indisponible.") from exc
+    except BotoCoreError as exc:
+        raise HTTPException(status_code=503, detail="Stockage distant indisponible.") from exc
+
+    filename = str(photo["original_filename"] or "photo.jpg").replace("\\", "/").split("/")[-1]
+    filename = "".join(c for c in filename if ord(c) >= 32 and ord(c) != 127) or "photo.jpg"
+    encoded = quote(filename, safe="")
+    headers = {
+        "Content-Disposition": f"attachment; filename*=UTF-8''{encoded}",
+        "Cache-Control": "private, no-store",
+    }
+    if obj.get("ContentLength") is not None:
+        headers["Content-Length"] = str(obj["ContentLength"])
+    body = obj["Body"]
+
+    def chunks():
+        try:
+            yield from body.iter_chunks(chunk_size=256 * 1024)
+        finally:
+            body.close()
+
+    return StreamingResponse(
+        chunks(), media_type="application/octet-stream", headers=headers
+    )
 
 
 @app.post("/api/events/{slug}/download-zip")
