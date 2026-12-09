@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, StreamingResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from PIL import Image
+from botocore.exceptions import ClientError
 
 import database as db
 from face_engine import FaceEngine
@@ -66,6 +67,55 @@ def get_event_dirs(slug: str):
     os.makedirs(web_dir, exist_ok=True)
     os.makedirs(thumb_dir, exist_ok=True)
     return hd_dir, web_dir, thumb_dir
+
+
+def photo_r2_key(path: str) -> str:
+    """Remove only an exact application URL prefix, never key characters."""
+    for prefix in ("/api/r2/", "/storage/"):
+        if path.startswith(prefix):
+            path = path[len(prefix):]
+            break
+    parts = path.split("/")
+    if (
+        len(parts) != 3
+        or parts[1] not in ("hd", "web", "thumb")
+        or any(part in ("", ".", "..") or "\\" in part for part in parts)
+    ):
+        raise HTTPException(status_code=404, detail="Chemin de photo invalide.")
+    return path
+
+
+def persist_photo_files(slug, photo_id, ext, hd_path, web_path, thumb_path, content_type):
+    """Publish database references only after the original and previews are stored."""
+    key_hd = f"{slug}/hd/{photo_id}{ext}"
+    key_web = key_hd if web_path == hd_path else f"{slug}/web/{photo_id}.webp"
+    key_thumb = key_hd if thumb_path == hd_path else f"{slug}/thumb/{photo_id}.webp"
+    try:
+        for key in (key_hd, key_web, key_thumb):
+            photo_r2_key(key)
+        r2_storage.upload_file(hd_path, key_hd, content_type=content_type or "image/jpeg")
+        if key_web != key_hd:
+            r2_storage.upload_file(web_path, key_web, content_type="image/webp")
+        if key_thumb != key_hd:
+            r2_storage.upload_file(thumb_path, key_thumb, content_type="image/webp")
+    except Exception as e:
+        print(f"R2 photo upload failed: {type(e).__name__}")
+        raise HTTPException(
+            status_code=503,
+            detail="Le stockage distant a échoué. La photo n'a pas été enregistrée. Réessayez."
+        ) from e
+    return tuple(f"/api/r2/{key}" for key in (key_hd, key_web, key_thumb))
+
+
+def require_r2_photo(key: str):
+    """Check the object exists before returning a signed link."""
+    try:
+        r2_storage.get_r2_client().head_object(Bucket=r2_storage.R2_BUCKET, Key=key)
+    except ClientError as e:
+        code = str(e.response.get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            raise HTTPException(status_code=404, detail="Photo absente du stockage distant.") from e
+        raise HTTPException(status_code=503, detail="Stockage distant indisponible.") from e
 
 
 # Mount storage as static files for fast web serving
@@ -216,10 +266,9 @@ async def upload_photos(slug: str, files: List[UploadFile] = File(...)):
             web_path = hd_path
             thumb_path = hd_path
 
-        # Relative paths for web serving
-        rel_hd = f"/storage/{slug}/hd/{photo_id}{ext}"
-        rel_web = f"/storage/{slug}/web/{photo_id}.webp"
-        rel_thumb = f"/storage/{slug}/thumb/{photo_id}.webp"
+        rel_hd, rel_web, rel_thumb = persist_photo_files(
+            slug, photo_id, ext, hd_path, web_path, thumb_path, file.content_type
+        )
 
         db.add_photo(
             photo_id=photo_id,
@@ -233,6 +282,7 @@ async def upload_photos(slug: str, files: List[UploadFile] = File(...)):
         )
 
         # Extract faces & embeddings
+        faces = []
         try:
             faces = engine.process_image(hd_path)
             for face in faces:
@@ -247,6 +297,7 @@ async def upload_photos(slug: str, files: List[UploadFile] = File(...)):
         except Exception as e:
             print(f"Face extraction error for {file.filename}: {e}")
 
+        r2_storage.backup_database(db.DB_PATH)
         uploaded_photos.append({
             "id": photo_id,
             "filename": file.filename,
@@ -310,23 +361,9 @@ async def upload_single_photo(slug: str, file: UploadFile = File(...)):
         web_path = hd_path
         thumb_path = hd_path
 
-    # Permanent Cloudflare R2 Upload
-    r2_key_hd = f"{slug}/hd/{photo_id}{ext}"
-    r2_key_web = f"{slug}/web/{photo_id}.webp"
-    r2_key_thumb = f"{slug}/thumb/{photo_id}.webp"
-
-    try:
-        r2_storage.upload_file(hd_path, r2_key_hd, content_type=file.content_type or "image/jpeg")
-        if os.path.exists(web_path):
-            r2_storage.upload_file(web_path, r2_key_web, content_type="image/webp")
-        if os.path.exists(thumb_path):
-            r2_storage.upload_file(thumb_path, r2_key_thumb, content_type="image/webp")
-    except Exception as e:
-        print(f"R2 storage upload error: {e}")
-
-    rel_hd = f"/api/r2/{r2_key_hd}"
-    rel_web = f"/api/r2/{r2_key_web}"
-    rel_thumb = f"/api/r2/{r2_key_thumb}"
+    rel_hd, rel_web, rel_thumb = persist_photo_files(
+        slug, photo_id, ext, hd_path, web_path, thumb_path, file.content_type
+    )
 
     db.add_photo(
         photo_id=photo_id,
@@ -392,7 +429,7 @@ def delete_photo(photo_id: str):
     for key in ["file_path_hd", "file_path_web", "file_path_thumb"]:
         p = photo.get(key)
         if p:
-            r2_key = p.lstrip("/storage/").replace("/api/r2/", "")
+            r2_key = photo_r2_key(p)
             r2_storage.delete_file(r2_key)
             abs_path = os.path.join(STORAGE_DIR, r2_key)
             if os.path.exists(abs_path):
@@ -575,10 +612,12 @@ def serve_r2_media(key: str):
     """
     Serves images stored in Cloudflare R2 via presigned redirect or local cache.
     """
+    key = photo_r2_key(key)
     local_path = os.path.join(STORAGE_DIR, key)
     if os.path.exists(local_path):
         return FileResponse(local_path)
 
+    require_r2_photo(key)
     presigned_url = r2_storage.get_presigned_url(key)
     return RedirectResponse(url=presigned_url, status_code=307)
 
@@ -590,7 +629,7 @@ def download_hd_photo(photo_id: str):
         raise HTTPException(status_code=404, detail="Photo introuvable.")
 
     p_hd = photo["file_path_hd"]
-    r2_key = p_hd.lstrip("/storage/").replace("/api/r2/", "")
+    r2_key = photo_r2_key(p_hd)
 
     local_path = os.path.join(STORAGE_DIR, r2_key)
     if os.path.exists(local_path):
@@ -601,6 +640,7 @@ def download_hd_photo(photo_id: str):
         )
 
     # Redirect to presigned Cloudflare R2 download URL
+    require_r2_photo(r2_key)
     download_url = r2_storage.get_presigned_url(r2_key)
     return RedirectResponse(url=download_url, status_code=307)
 
@@ -621,14 +661,15 @@ def download_photos_zip(slug: str, payload: BatchDownloadRequest):
             photo = db.get_photo_by_id(photo_id)
             if photo and photo["event_slug"] == slug:
                 p_hd = photo["file_path_hd"]
-                r2_key = p_hd.lstrip("/storage/").replace("/api/r2/", "")
+                r2_key = photo_r2_key(p_hd)
                 local_path = os.path.join(STORAGE_DIR, r2_key)
                 if os.path.exists(local_path):
                     zip_file.write(local_path, arcname=photo["original_filename"])
                 else:
                     data = r2_storage.get_object_bytes(r2_key)
-                    if data:
-                        zip_file.writestr(photo["original_filename"], data)
+                    if data is None:
+                        raise HTTPException(status_code=404, detail="Une photo de la sélection est indisponible dans le stockage distant.")
+                    zip_file.writestr(photo["original_filename"], data)
 
     zip_buffer.seek(0)
     zip_filename = f"{slug}-photos-hd.zip"
